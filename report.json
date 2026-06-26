@@ -1,0 +1,31 @@
+{
+  "summary": {
+    "total_packets": 24,
+    "total_bytes": 7616,
+    "tcp_packets": 24,
+    "udp_packets": 0,
+    "forwarded": 24,
+    "dropped": 0,
+    "drop_rate_percent": 0.00
+  },
+  "thread_stats": {
+    "lb0_dispatched": 17,
+    "lb1_dispatched": 7,
+    "fp0_processed": 17,
+    "fp1_processed": 0,
+    "fp2_processed": 0,
+    "fp3_processed": 7
+  },
+  "app_breakdown": [
+    { "app": "HTTPS", "packets": 14, "percent": 58.33, "blocked": false },
+    { "app": "Unknown", "packets": 10, "percent": 41.67, "blocked": false }
+  ],
+  "detected_snis": [
+
+  ],
+  "blocked_rules": {
+    "ips": [],
+    "apps": [],
+    "domains": []
+  }
+}

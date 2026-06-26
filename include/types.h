@@ -130,6 +130,14 @@ struct Connection {
     bool syn_seen = false;
     bool syn_ack_seen = false;
     bool fin_seen = false;
+
+    // TLS stream reassembly buffer for SNI extraction.
+    // Accumulated in-order TCP payload bytes until Client Hello is complete.
+    // Freed as soon as SNI is extracted or TLS_BUF_LIMIT is reached.
+    std::vector<uint8_t> tls_buf;
+    uint32_t tls_next_seq = 0;
+    bool tls_buf_active = false;
+    static constexpr size_t TLS_BUF_LIMIT = 8192;
 };
 
 // ============================================================================
@@ -145,8 +153,9 @@ struct PacketJob {
     size_t payload_offset = 0;
     size_t payload_length = 0;
     uint8_t tcp_flags = 0;
+    uint32_t seq_number = 0;
     const uint8_t* payload_data = nullptr;
-    
+
     // Timestamps
     uint32_t ts_sec;
     uint32_t ts_usec;

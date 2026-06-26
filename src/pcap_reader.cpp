@@ -58,14 +58,78 @@ bool PcapReader::open(const std::string& filename) {
     return true;
 }
 
+bool PcapReader::openLive(const std::string& interface, int snaplen, int timeout_ms) {
+    close();
+
+    live_handle_ = pcap_open_live(interface.c_str(), snaplen,
+                                  /*promisc=*/1, timeout_ms, errbuf_);
+    if (!live_handle_) {
+        std::cerr << "Error: Could not open interface '" << interface
+                  << "': " << errbuf_ << std::endl;
+        return false;
+    }
+
+    live_mode_ = true;
+
+    // Build a synthetic global header so the rest of the pipeline works unchanged
+    global_header_.magic_number  = 0xa1b2c3d4;
+    global_header_.version_major = 2;
+    global_header_.version_minor = 4;
+    global_header_.thiszone      = 0;
+    global_header_.sigfigs       = 0;
+    global_header_.snaplen       = static_cast<uint32_t>(snaplen);
+    global_header_.network       = static_cast<uint32_t>(pcap_datalink(live_handle_));
+
+    std::cout << "Live capture on: " << interface << std::endl;
+    std::cout << "  Snaplen:   " << snaplen << " bytes" << std::endl;
+    std::cout << "  Link type: " << global_header_.network
+              << (global_header_.network == 1 ? " (Ethernet)" : "") << std::endl;
+
+    return true;
+}
+
+void PcapReader::breakLoop() {
+    if (live_handle_) pcap_breakloop(live_handle_);
+}
+
 void PcapReader::close() {
     if (file_.is_open()) {
         file_.close();
     }
+    if (live_handle_) {
+        pcap_close(live_handle_);
+        live_handle_ = nullptr;
+    }
+    live_mode_ = false;
     needs_byte_swap_ = false;
 }
 
 bool PcapReader::readNextPacket(RawPacket& packet) {
+    // ── Live capture path ────────────────────────────────────────────────────
+    if (live_mode_) {
+        if (!live_handle_) return false;
+
+        struct pcap_pkthdr* pkthdr = nullptr;
+        const u_char*       pkt_data = nullptr;
+
+        while (true) {
+            int ret = pcap_next_ex(live_handle_, &pkthdr, &pkt_data);
+            if (ret == 1) {
+                // Got a packet
+                packet.header.ts_sec   = static_cast<uint32_t>(pkthdr->ts.tv_sec);
+                packet.header.ts_usec  = static_cast<uint32_t>(pkthdr->ts.tv_usec);
+                packet.header.incl_len = pkthdr->caplen;
+                packet.header.orig_len = pkthdr->len;
+                packet.data.assign(pkt_data, pkt_data + pkthdr->caplen);
+                return true;
+            }
+            if (ret == 0) continue;  // read timeout — loop again
+            // ret == -1: error   ret == -2: pcap_breakloop() was called
+            return false;
+        }
+    }
+
+    // ── File (offline) path ──────────────────────────────────────────────────
     if (!file_.is_open()) {
         return false;
     }

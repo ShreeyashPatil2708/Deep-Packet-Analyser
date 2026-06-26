@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <fstream>
+#include <pcap/pcap.h>
 
 namespace PacketAnalyzer {
 
@@ -43,27 +44,41 @@ public:
 
     // Open a pcap file for reading
     bool open(const std::string& filename);
-    
-    // Close the file
+
+    // Open a live capture on a network interface
+    bool openLive(const std::string& interface, int snaplen = 65535, int timeout_ms = 1000);
+
+    // Signal live capture to stop (safe to call from a signal handler)
+    void breakLoop();
+
+    // Close the file / live handle
     void close();
-    
-    // Read the next packet, returns false if no more packets
+
+    // Read the next packet, returns false if no more packets (or capture stopped)
     bool readNextPacket(RawPacket& packet);
-    
+
     // Get the global header info
     const PcapGlobalHeader& getGlobalHeader() const { return global_header_; }
-    
-    // Check if file is open
-    bool isOpen() const { return file_.is_open(); }
-    
-    // Check if we need to swap byte order
+
+    // Check if file or live handle is open
+    bool isOpen() const { return file_.is_open() || live_handle_ != nullptr; }
+
+    // True when in live capture mode
+    bool isLive() const { return live_mode_; }
+
+    // Check if we need to swap byte order (file mode only)
     bool needsByteSwap() const { return needs_byte_swap_; }
 
 private:
     std::ifstream file_;
-    PcapGlobalHeader global_header_;
+    PcapGlobalHeader global_header_{};
     bool needs_byte_swap_ = false;
-    
+
+    // Live capture state
+    pcap_t* live_handle_ = nullptr;
+    bool live_mode_ = false;
+    char errbuf_[PCAP_ERRBUF_SIZE]{};
+
     // Helper to swap bytes if needed
     uint16_t maybeSwap16(uint16_t value);
     uint32_t maybeSwap32(uint32_t value);

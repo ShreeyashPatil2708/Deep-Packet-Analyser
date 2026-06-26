@@ -3,6 +3,9 @@
 
 #include <iostream>
 #include <fstream>
+#include <sstream>
+#include <cstdio>
+#include <csignal>
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -143,6 +146,44 @@ public:
         return false;
     }
 
+    bool isAppBlocked(AppType app) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return blocked_apps_.count(app) > 0;
+    }
+
+    bool isSNIBlocked(const std::string& sni) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& dom : blocked_domains_) {
+            if (sni.find(dom) != std::string::npos) return true;
+        }
+        return false;
+    }
+
+    std::vector<std::string> getBlockedIPStrings() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<std::string> result;
+        result.reserve(blocked_ips_.size());
+        for (uint32_t ip : blocked_ips_) {
+            result.push_back(ipToString(ip));
+        }
+        return result;
+    }
+
+    std::vector<std::string> getBlockedAppStrings() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<std::string> result;
+        result.reserve(blocked_apps_.size());
+        for (AppType app : blocked_apps_) {
+            result.push_back(appTypeToString(app));
+        }
+        return result;
+    }
+
+    std::vector<std::string> getBlockedDomainsList() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return blocked_domains_;
+    }
+
 private:
     static uint32_t parseIP(const std::string& ip) {
         uint32_t result = 0;
@@ -153,7 +194,16 @@ private:
         }
         return result | (octet << shift);
     }
-    
+
+    static std::string ipToString(uint32_t ip) {
+        std::ostringstream ss;
+        ss << ((ip >> 0) & 0xFF) << "."
+           << ((ip >> 8) & 0xFF) << "."
+           << ((ip >> 16) & 0xFF) << "."
+           << ((ip >> 24) & 0xFF);
+        return ss.str();
+    }
+
     mutable std::mutex mutex_;
     std::unordered_set<uint32_t> blocked_ips_;
     std::unordered_set<AppType> blocked_apps_;
@@ -349,6 +399,15 @@ private:
 };
 
 // =============================================================================
+// SIGINT support for live capture
+// =============================================================================
+static PcapReader* g_live_reader_ptr = nullptr;
+
+static void sigintHandler(int) {
+    if (g_live_reader_ptr) g_live_reader_ptr->breakLoop();
+}
+
+// =============================================================================
 // DPI Engine
 // =============================================================================
 class DPIEngine {
@@ -389,7 +448,137 @@ public:
     void blockIP(const std::string& ip) { rules_.blockIP(ip); }
     void blockApp(const std::string& app) { rules_.blockApp(app); }
     void blockDomain(const std::string& dom) { rules_.blockDomain(dom); }
-    
+    void setJSONReportPath(const std::string& path) { json_report_path_ = path; }
+
+    // ── Live capture ─────────────────────────────────────────────────────────
+    bool processLive(const std::string& interface, const std::string& output_file) {
+        PcapReader reader;
+
+        // Register SIGINT handler so Ctrl+C stops the capture gracefully
+        g_live_reader_ptr = &reader;
+        std::signal(SIGINT, sigintHandler);
+
+        if (!reader.openLive(interface)) {
+            g_live_reader_ptr = nullptr;
+            return false;
+        }
+
+        // Output file is optional in live mode
+        std::ofstream output;
+        bool has_output = !output_file.empty();
+        if (has_output) {
+            output.open(output_file, std::ios::binary);
+            if (!output.is_open()) {
+                std::cerr << "Warning: Cannot open output file '" << output_file
+                          << "' — capture will proceed without saving packets\n";
+                has_output = false;
+            } else {
+                const auto& hdr = reader.getGlobalHeader();
+                output.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+            }
+        }
+
+        // Start pipeline threads
+        for (auto& fp : fps_) fp->start();
+        for (auto& lb : lbs_) lb->start();
+
+        // Output writer thread
+        std::atomic<bool> output_running{true};
+        std::thread output_thread([&]() {
+            while (output_running || output_queue_.size() > 0) {
+                auto pkt_opt = output_queue_.pop(50);
+                if (!pkt_opt) continue;
+                if (has_output) {
+                    PcapPacketHeader phdr;
+                    phdr.ts_sec   = pkt_opt->ts_sec;
+                    phdr.ts_usec  = pkt_opt->ts_usec;
+                    phdr.incl_len = static_cast<uint32_t>(pkt_opt->data.size());
+                    phdr.orig_len = static_cast<uint32_t>(pkt_opt->data.size());
+                    output.write(reinterpret_cast<const char*>(&phdr), sizeof(phdr));
+                    output.write(reinterpret_cast<const char*>(pkt_opt->data.data()),
+                                 pkt_opt->data.size());
+                }
+            }
+        });
+
+        std::cout << "[Live] Capturing on " << interface << " — press Ctrl+C to stop\n";
+
+        RawPacket raw;
+        ParsedPacket parsed;
+        uint32_t pkt_id = 0;
+
+        while (reader.readNextPacket(raw)) {
+            if (!PacketParser::parse(raw, parsed)) continue;
+            if (!parsed.has_ip || (!parsed.has_tcp && !parsed.has_udp)) continue;
+
+            Packet pkt;
+            pkt.id       = pkt_id++;
+            pkt.ts_sec   = raw.header.ts_sec;
+            pkt.ts_usec  = raw.header.ts_usec;
+            pkt.tcp_flags = parsed.tcp_flags;
+            pkt.data     = std::move(raw.data);
+
+            auto parseIPv4 = [](const std::string& ip) -> uint32_t {
+                uint32_t result = 0;
+                int octet = 0, shift = 0;
+                for (char c : ip) {
+                    if (c == '.') { result |= (octet << shift); shift += 8; octet = 0; }
+                    else if (c >= '0' && c <= '9') octet = octet * 10 + (c - '0');
+                }
+                return result | (octet << shift);
+            };
+
+            pkt.tuple.src_ip   = parseIPv4(parsed.src_ip);
+            pkt.tuple.dst_ip   = parseIPv4(parsed.dest_ip);
+            pkt.tuple.src_port = parsed.src_port;
+            pkt.tuple.dst_port = parsed.dest_port;
+            pkt.tuple.protocol = parsed.protocol;
+
+            pkt.payload_offset = 14; // Ethernet header
+            if (pkt.data.size() > 14) {
+                uint8_t ip_ihl = pkt.data[14] & 0x0F;
+                pkt.payload_offset += ip_ihl * 4;
+                if (parsed.has_tcp && pkt.payload_offset + 12 < pkt.data.size()) {
+                    uint8_t tcp_off = (pkt.data[pkt.payload_offset + 12] >> 4) & 0x0F;
+                    pkt.payload_offset += tcp_off * 4;
+                } else if (parsed.has_udp) {
+                    pkt.payload_offset += 8;
+                }
+                pkt.payload_length = (pkt.payload_offset < pkt.data.size())
+                                      ? pkt.data.size() - pkt.payload_offset : 0;
+            }
+
+            stats_.total_packets++;
+            stats_.total_bytes += pkt.data.size();
+            if (parsed.has_tcp) stats_.tcp_packets++;
+            else if (parsed.has_udp) stats_.udp_packets++;
+
+            FiveTupleHash hasher;
+            size_t lb_idx = hasher(pkt.tuple) % lbs_.size();
+            lbs_[lb_idx]->queue().push(std::move(pkt));
+        }
+
+        std::cout << "[Live] Capture stopped. " << pkt_id << " packets captured.\n";
+        g_live_reader_ptr = nullptr;
+        reader.close();
+
+        // Drain queues
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        for (auto& lb : lbs_) lb->stop();
+        for (auto& fp : fps_) fp->stop();
+        output_running = false;
+        output_queue_.shutdown();
+        output_thread.join();
+
+        if (has_output) output.close();
+
+        printReport();
+        if (!json_report_path_.empty()) exportJSON(json_report_path_);
+
+        return true;
+    }
+
+    // ── Offline file processing ───────────────────────────────────────────────
     bool process(const std::string& input_file, const std::string& output_file) {
         // Open input
         PcapReader reader;
@@ -513,7 +702,11 @@ public:
         
         // Print report
         printReport();
-        
+
+        if (!json_report_path_.empty()) {
+            exportJSON(json_report_path_);
+        }
+
         return true;
     }
 
@@ -524,7 +717,149 @@ private:
     TSQueue<Packet> output_queue_;
     std::vector<std::unique_ptr<FastPath>> fps_;
     std::vector<std::unique_ptr<LoadBalancer>> lbs_;
-    
+    std::string json_report_path_;
+
+    static std::string jsonEscape(const std::string& s) {
+        std::string out;
+        out.reserve(s.size() + 4);
+        for (unsigned char c : s) {
+            switch (c) {
+                case '"':  out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\n': out += "\\n";  break;
+                case '\r': out += "\\r";  break;
+                case '\t': out += "\\t";  break;
+                default:
+                    if (c < 0x20) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                        out += buf;
+                    } else {
+                        out += static_cast<char>(c);
+                    }
+            }
+        }
+        return out;
+    }
+
+    void exportJSON(const std::string& path) {
+        std::ofstream f(path);
+        if (!f.is_open()) {
+            std::cerr << "[Report] Error: Cannot open " << path << " for writing\n";
+            return;
+        }
+
+        uint64_t total   = stats_.total_packets.load();
+        uint64_t dropped = stats_.dropped.load();
+        double drop_rate = total > 0 ? (100.0 * dropped / total) : 0.0;
+
+        // Snapshot app data under the lock, then release before querying rules
+        std::vector<std::pair<AppType, uint64_t>> sorted_apps;
+        std::unordered_map<std::string, AppType> detected_snis_copy;
+        {
+            std::lock_guard<std::mutex> lock(stats_.app_mutex);
+            sorted_apps.assign(stats_.app_counts.begin(), stats_.app_counts.end());
+            detected_snis_copy = stats_.detected_snis;
+        }
+        std::sort(sorted_apps.begin(), sorted_apps.end(),
+                  [](const auto& a, const auto& b) { return a.second > b.second; });
+
+        std::ostringstream j;
+        j << std::fixed << std::setprecision(2);
+        j << "{\n";
+
+        // summary
+        j << "  \"summary\": {\n"
+          << "    \"total_packets\": "     << total                         << ",\n"
+          << "    \"total_bytes\": "       << stats_.total_bytes.load()     << ",\n"
+          << "    \"tcp_packets\": "       << stats_.tcp_packets.load()     << ",\n"
+          << "    \"udp_packets\": "       << stats_.udp_packets.load()     << ",\n"
+          << "    \"forwarded\": "         << stats_.forwarded.load()       << ",\n"
+          << "    \"dropped\": "           << dropped                       << ",\n"
+          << "    \"drop_rate_percent\": " << drop_rate                     << "\n"
+          << "  },\n";
+
+        // thread_stats
+        j << "  \"thread_stats\": {\n";
+        bool first_ts = true;
+        for (size_t i = 0; i < lbs_.size(); i++) {
+            if (!first_ts) j << ",\n";
+            j << "    \"lb" << i << "_dispatched\": " << lbs_[i]->dispatched();
+            first_ts = false;
+        }
+        for (size_t i = 0; i < fps_.size(); i++) {
+            j << ",\n";
+            j << "    \"fp" << i << "_processed\": " << fps_[i]->processed();
+        }
+        j << "\n  },\n";
+
+        // app_breakdown
+        j << "  \"app_breakdown\": [\n";
+        {
+            bool first_app = true;
+            for (const auto& [app, count] : sorted_apps) {
+                double pct = total > 0 ? (100.0 * count / total) : 0.0;
+                bool blocked = rules_.isAppBlocked(app);
+                if (!first_app) j << ",\n";
+                j << "    { \"app\": \""     << jsonEscape(appTypeToString(app)) << "\""
+                  << ", \"packets\": "        << count
+                  << ", \"percent\": "        << pct
+                  << ", \"blocked\": "        << (blocked ? "true" : "false") << " }";
+                first_app = false;
+            }
+        }
+        j << "\n  ],\n";
+
+        // detected_snis
+        j << "  \"detected_snis\": [\n";
+        {
+            bool first_sni = true;
+            for (const auto& [sni, app] : detected_snis_copy) {
+                bool blocked = rules_.isAppBlocked(app) || rules_.isSNIBlocked(sni);
+                if (!first_sni) j << ",\n";
+                j << "    { \"domain\": \"" << jsonEscape(sni) << "\""
+                  << ", \"app\": \""         << jsonEscape(appTypeToString(app)) << "\""
+                  << ", \"blocked\": "       << (blocked ? "true" : "false") << " }";
+                first_sni = false;
+            }
+        }
+        j << "\n  ],\n";
+
+        // blocked_rules
+        j << "  \"blocked_rules\": {\n";
+        auto b_ips     = rules_.getBlockedIPStrings();
+        auto b_apps    = rules_.getBlockedAppStrings();
+        auto b_domains = rules_.getBlockedDomainsList();
+
+        j << "    \"ips\": [";
+        for (size_t i = 0; i < b_ips.size(); i++) {
+            if (i > 0) j << ", ";
+            j << "\"" << jsonEscape(b_ips[i]) << "\"";
+        }
+        j << "],\n";
+
+        j << "    \"apps\": [";
+        for (size_t i = 0; i < b_apps.size(); i++) {
+            if (i > 0) j << ", ";
+            j << "\"" << jsonEscape(b_apps[i]) << "\"";
+        }
+        j << "],\n";
+
+        j << "    \"domains\": [";
+        for (size_t i = 0; i < b_domains.size(); i++) {
+            if (i > 0) j << ", ";
+            j << "\"" << jsonEscape(b_domains[i]) << "\"";
+        }
+        j << "]\n";
+
+        j << "  }\n}\n";
+
+        f << j.str();
+        f.close();
+
+        std::cout << "[Report] JSON written to " << path << "\n";
+    }
+
     void printReport() {
         std::cout << "\n";
         std::cout << "╔══════════════════════════════════════════════════════════════╗\n";
@@ -592,7 +927,11 @@ void printUsage(const char* prog) {
 DPI Engine v2.0 - Multi-threaded Deep Packet Inspection
 ========================================================
 
-Usage: )" << prog << R"( <input.pcap> <output.pcap> [options]
+Offline mode (read from pcap file):
+  )" << prog << R"( <input.pcap> <output.pcap> [options]
+
+Live capture mode (sniff a network interface):
+  )" << prog << R"( --live <interface> [output.pcap] [options]
 
 Options:
   --block-ip <ip>        Block source IP
@@ -600,43 +939,76 @@ Options:
   --block-domain <dom>   Block domain (substring match)
   --lbs <n>              Number of load balancer threads (default: 2)
   --fps <n>              FP threads per LB (default: 2)
+  --report-json <file>   Write JSON report to file after processing
 
-Example:
+Examples:
   )" << prog << R"( capture.pcap filtered.pcap --block-app YouTube --block-ip 192.168.1.50
+  )" << prog << R"( capture.pcap filtered.pcap --block-app YouTube --report-json report.json
+  sudo )" << prog << R"( --live en0
+  sudo )" << prog << R"( --live en0 live_out.pcap --block-app YouTube --report-json report.json
 )";
 }
 
 int main(int argc, char* argv[]) {
-    if (argc < 3) {
+    if (argc < 2) {
         printUsage(argv[0]);
         return 1;
     }
-    
-    std::string input = argv[1];
-    std::string output = argv[2];
-    
+
+    std::string input, output, live_interface;
+    bool live_mode = false;
     DPIEngine::Config cfg;
     std::vector<std::string> block_ips, block_apps, block_domains;
-    
-    for (int i = 3; i < argc; i++) {
+    std::string json_report_path;
+
+    int arg_start = 1;
+
+    if (std::string(argv[1]) == "--live") {
+        if (argc < 3) {
+            std::cerr << "Error: --live requires an interface name\n";
+            printUsage(argv[0]);
+            return 1;
+        }
+        live_mode      = true;
+        live_interface = argv[2];
+        arg_start      = 3;
+        // Optional output file: next positional arg (if it doesn't start with --)
+        if (arg_start < argc && std::string(argv[arg_start]).rfind("--", 0) != 0) {
+            output = argv[arg_start++];
+        }
+    } else {
+        if (argc < 3) {
+            printUsage(argv[0]);
+            return 1;
+        }
+        input     = argv[1];
+        output    = argv[2];
+        arg_start = 3;
+    }
+
+    for (int i = arg_start; i < argc; i++) {
         std::string arg = argv[i];
-        if (arg == "--block-ip" && i + 1 < argc) block_ips.push_back(argv[++i]);
-        else if (arg == "--block-app" && i + 1 < argc) block_apps.push_back(argv[++i]);
+        if      (arg == "--block-ip"     && i + 1 < argc) block_ips.push_back(argv[++i]);
+        else if (arg == "--block-app"    && i + 1 < argc) block_apps.push_back(argv[++i]);
         else if (arg == "--block-domain" && i + 1 < argc) block_domains.push_back(argv[++i]);
-        else if (arg == "--lbs" && i + 1 < argc) cfg.num_lbs = std::stoi(argv[++i]);
-        else if (arg == "--fps" && i + 1 < argc) cfg.fps_per_lb = std::stoi(argv[++i]);
+        else if (arg == "--lbs"          && i + 1 < argc) cfg.num_lbs     = std::stoi(argv[++i]);
+        else if (arg == "--fps"          && i + 1 < argc) cfg.fps_per_lb  = std::stoi(argv[++i]);
+        else if (arg == "--report-json"  && i + 1 < argc) json_report_path = argv[++i];
     }
-    
+
     DPIEngine engine(cfg);
-    
-    for (const auto& ip : block_ips) engine.blockIP(ip);
-    for (const auto& app : block_apps) engine.blockApp(app);
+    for (const auto& ip  : block_ips)     engine.blockIP(ip);
+    for (const auto& app : block_apps)    engine.blockApp(app);
     for (const auto& dom : block_domains) engine.blockDomain(dom);
-    
-    if (!engine.process(input, output)) {
-        return 1;
+    if (!json_report_path.empty()) engine.setJSONReportPath(json_report_path);
+
+    if (live_mode) {
+        if (!engine.processLive(live_interface, output)) return 1;
+        if (!output.empty()) std::cout << "\nOutput written to: " << output << "\n";
+    } else {
+        if (!engine.process(input, output)) return 1;
+        std::cout << "\nOutput written to: " << output << "\n";
     }
-    
-    std::cout << "\nOutput written to: " << output << "\n";
+
     return 0;
 }

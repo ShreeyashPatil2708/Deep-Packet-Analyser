@@ -13,9 +13,9 @@ LoadBalancer::LoadBalancer(int lb_id,
                            int fp_start_id)
     : lb_id_(lb_id),
       fp_start_id_(fp_start_id),
-      num_fps_(fp_queues.size()),
+      num_fps_(static_cast<int>(fp_queues.size())),
       input_queue_(10000),
-      fp_queues_(std::move(fp_queues)),
+      fp_queues_(fp_queues),
       per_fp_counts_(fp_queues.size()) {
 }
 

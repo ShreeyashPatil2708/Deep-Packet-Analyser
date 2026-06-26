@@ -1,0 +1,7 @@
+build/
+*.o
+*.pcap
+dpi_engine
+packet_analyzer
+.claude/
+CLAUDE.md

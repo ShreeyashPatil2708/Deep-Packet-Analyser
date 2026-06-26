@@ -65,8 +65,21 @@ AppType sniToAppType(const std::string& sni) {
     std::transform(lower_sni.begin(), lower_sni.end(), lower_sni.begin(),
                    [](unsigned char c) { return std::tolower(c); });
     
-    // Check for known patterns
-    // Google (including YouTube, which is owned by Google)
+    // Check for known patterns.
+    // More specific checks (YouTube, Instagram, WhatsApp) come before their
+    // parent-company checks (Google, Facebook) to prevent misclassification.
+
+    // YouTube — checked before Google because googlevideo.com and yt3.ggpht.com
+    // would otherwise match the Google block first.
+    if (lower_sni.find("youtube") != std::string::npos ||
+        lower_sni.find("ytimg") != std::string::npos ||
+        lower_sni.find("youtu.be") != std::string::npos ||
+        lower_sni.find("googlevideo") != std::string::npos ||
+        lower_sni.find("yt3.ggpht") != std::string::npos) {
+        return AppType::YOUTUBE;
+    }
+
+    // Google
     if (lower_sni.find("google") != std::string::npos ||
         lower_sni.find("gstatic") != std::string::npos ||
         lower_sni.find("googleapis") != std::string::npos ||
@@ -74,15 +87,20 @@ AppType sniToAppType(const std::string& sni) {
         lower_sni.find("gvt1") != std::string::npos) {
         return AppType::GOOGLE;
     }
-    
-    // YouTube
-    if (lower_sni.find("youtube") != std::string::npos ||
-        lower_sni.find("ytimg") != std::string::npos ||
-        lower_sni.find("youtu.be") != std::string::npos ||
-        lower_sni.find("yt3.ggpht") != std::string::npos) {
-        return AppType::YOUTUBE;
+
+    // Instagram — checked before Facebook because cdninstagram.com would
+    // otherwise match the fbcdn/meta Facebook patterns indirectly.
+    if (lower_sni.find("instagram") != std::string::npos ||
+        lower_sni.find("cdninstagram") != std::string::npos) {
+        return AppType::INSTAGRAM;
     }
-    
+
+    // WhatsApp — checked before Facebook for the same parent-company reason.
+    if (lower_sni.find("whatsapp") != std::string::npos ||
+        lower_sni.find("wa.me") != std::string::npos) {
+        return AppType::WHATSAPP;
+    }
+
     // Facebook/Meta
     if (lower_sni.find("facebook") != std::string::npos ||
         lower_sni.find("fbcdn") != std::string::npos ||
@@ -92,23 +110,16 @@ AppType sniToAppType(const std::string& sni) {
         return AppType::FACEBOOK;
     }
     
-    // Instagram (owned by Meta)
-    if (lower_sni.find("instagram") != std::string::npos ||
-        lower_sni.find("cdninstagram") != std::string::npos) {
-        return AppType::INSTAGRAM;
-    }
-    
-    // WhatsApp (owned by Meta)
-    if (lower_sni.find("whatsapp") != std::string::npos ||
-        lower_sni.find("wa.me") != std::string::npos) {
-        return AppType::WHATSAPP;
-    }
-    
-    // Twitter/X
+    // Twitter/X — "t.co" must be a domain suffix (not a substring like "microsoft.com")
+    auto ends_with_domain = [](const std::string& sni, const std::string& dom) {
+        return sni.size() >= dom.size() &&
+               sni.compare(sni.size() - dom.size(), dom.size(), dom) == 0 &&
+               (sni.size() == dom.size() || sni[sni.size() - dom.size() - 1] == '.');
+    };
     if (lower_sni.find("twitter") != std::string::npos ||
         lower_sni.find("twimg") != std::string::npos ||
-        lower_sni.find("x.com") != std::string::npos ||
-        lower_sni.find("t.co") != std::string::npos) {
+        ends_with_domain(lower_sni, "x.com") ||
+        ends_with_domain(lower_sni, "t.co")) {
         return AppType::TWITTER;
     }
     

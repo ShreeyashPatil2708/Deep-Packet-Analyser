@@ -249,8 +249,9 @@ PacketJob DPIEngine::createPacketJob(const PacketAnalyzer::RawPacket& raw,
     job.tuple.dst_port = parsed.dest_port;
     job.tuple.protocol = parsed.protocol;
     
-    // TCP flags
+    // TCP flags and sequence number
     job.tcp_flags = parsed.tcp_flags;
+    job.seq_number = parsed.seq_number;
     
     // Copy packet data
     job.data = raw.data;

@@ -1,4 +1,5 @@
 #include "fast_path.h"
+#include <algorithm>
 #include <iostream>
 #include <sstream>
 #include <iomanip>
@@ -111,20 +112,24 @@ void FastPathProcessor::inspectPayload(PacketJob& job, Connection* conn) {
     if (job.payload_length == 0 || job.payload_offset >= job.data.size()) {
         return;
     }
-    
+
     const uint8_t* payload = job.data.data() + job.payload_offset;
-    
-    // Try TLS SNI extraction first (most common for HTTPS)
-    if (tryExtractSNI(job, conn)) {
+
+    // TLS/HTTPS: accumulate stream bytes and attempt SNI extraction each time.
+    // Never fall back to a port-based HTTPS classification here — tryExtractSNI
+    // handles the give-up itself after TLS_BUF_LIMIT bytes, ensuring the
+    // connection is never locked out of further inspection prematurely.
+    if (job.tuple.dst_port == 443 || job.tuple.dst_port == 8443) {
+        tryExtractSNI(job, conn);
         return;
     }
-    
-    // Try HTTP Host header extraction
+
+    // Plain HTTP: extract Host header for app classification
     if (tryExtractHTTPHost(job, conn)) {
         return;
     }
-    
-    // Check for DNS (port 53)
+
+    // DNS: classify and extract queried domain
     if (job.tuple.dst_port == 53 || job.tuple.src_port == 53) {
         auto domain = DNSExtractor::extractQuery(payload, job.payload_length);
         if (domain) {
@@ -132,41 +137,63 @@ void FastPathProcessor::inspectPayload(PacketJob& job, Connection* conn) {
             return;
         }
     }
-    
-    // Basic port-based classification as fallback
+
+    // Port-based fallback for plain HTTP only
     if (job.tuple.dst_port == 80) {
         conn_tracker_.classifyConnection(conn, AppType::HTTP, "");
-    } else if (job.tuple.dst_port == 443) {
-        conn_tracker_.classifyConnection(conn, AppType::HTTPS, "");
     }
 }
 
 bool FastPathProcessor::tryExtractSNI(const PacketJob& job, Connection* conn) {
-    // Only for port 443 (HTTPS) or if it looks like TLS
-    if (job.tuple.dst_port != 443 && job.payload_length < 50) {
+    if (job.tuple.dst_port != 443 && job.tuple.dst_port != 8443) {
         return false;
     }
-    
-    if (job.payload_offset >= job.data.size() || job.payload_length == 0) {
+    if (job.payload_length == 0 || job.payload_offset >= job.data.size()) {
         return false;
     }
-    
-    const uint8_t* payload = job.data.data() + job.payload_offset;
-    auto sni = SNIExtractor::extract(payload, job.payload_length);
-    if (sni) {
-        sni_extractions_++;
-        
-        // Map SNI to app type
-        AppType app = sniToAppType(*sni);
-        conn_tracker_.classifyConnection(conn, app, *sni);
-        
-        if (app != AppType::UNKNOWN && app != AppType::HTTPS) {
-            classification_hits_++;
-        }
-        
+
+    // Initialize the stream buffer on the first data segment for this connection.
+    if (!conn->tls_buf_active) {
+        conn->tls_buf_active = true;
+        conn->tls_next_seq = job.seq_number;
+    }
+
+    // Append this segment if it is the next expected one (in-order delivery).
+    // Out-of-order segments are skipped; they will be retransmitted in order
+    // in practice, and PCAP captures are almost always sequential.
+    if (job.seq_number == conn->tls_next_seq) {
+        const uint8_t* payload = job.data.data() + job.payload_offset;
+        size_t space = Connection::TLS_BUF_LIMIT - conn->tls_buf.size();
+        size_t to_append = std::min(job.payload_length, space);
+        conn->tls_buf.insert(conn->tls_buf.end(), payload, payload + to_append);
+        conn->tls_next_seq += static_cast<uint32_t>(job.payload_length);
+    }
+
+    // Give up once the buffer is full — no valid Client Hello in this much data.
+    if (conn->tls_buf.size() >= Connection::TLS_BUF_LIMIT) {
+        conn_tracker_.classifyConnection(conn, AppType::HTTPS, "");
+        conn->tls_buf.clear();
+        conn->tls_buf.shrink_to_fit();
         return true;
     }
-    
+
+    // Attempt SNI extraction on accumulated stream bytes.
+    if (!conn->tls_buf.empty()) {
+        auto sni = SNIExtractor::extract(conn->tls_buf.data(), conn->tls_buf.size());
+        if (sni) {
+            sni_extractions_++;
+            AppType app = sniToAppType(*sni);
+            conn_tracker_.classifyConnection(conn, app, *sni);
+            if (app != AppType::UNKNOWN && app != AppType::HTTPS) {
+                classification_hits_++;
+            }
+            conn->tls_buf.clear();
+            conn->tls_buf.shrink_to_fit();
+            return true;
+        }
+    }
+
+    // Not classified yet — keep accumulating on subsequent packets.
     return false;
 }
 
@@ -224,7 +251,7 @@ PacketAction FastPathProcessor::checkRules(const PacketJob& job, Connection* con
             case RuleManager::BlockReason::APP:
                 ss << "App " << block_reason->detail;
                 break;
-            case RuleManager::BlockReason::DOMAIN:
+            case RuleManager::BlockReason::DOMAIN_RULE:
                 ss << "Domain " << block_reason->detail;
                 break;
             case RuleManager::BlockReason::PORT:
