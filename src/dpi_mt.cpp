@@ -136,9 +136,11 @@ public:
         std::cout << "[Rules] Blocked domain: " << domain << "\n";
     }
     
-    bool isBlocked(uint32_t src_ip, AppType app, const std::string& sni) const {
+    // Both endpoints are checked: a rule for an IP should catch traffic in either
+    // direction, not just packets originating from it.
+    bool isBlocked(uint32_t src_ip, uint32_t dst_ip, AppType app, const std::string& sni) const {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (blocked_ips_.count(src_ip)) return true;
+        if (blocked_ips_.count(src_ip) || blocked_ips_.count(dst_ip)) return true;
         if (blocked_apps_.count(app)) return true;
         for (const auto& dom : blocked_domains_) {
             if (sni.find(dom) != std::string::npos) return true;
@@ -293,7 +295,7 @@ private:
             
             // Check blocking
             if (!flow.blocked) {
-                flow.blocked = rules_->isBlocked(pkt.tuple.src_ip, flow.app_type, flow.sni);
+                flow.blocked = rules_->isBlocked(pkt.tuple.src_ip, pkt.tuple.dst_ip, flow.app_type, flow.sni);
             }
             
             // Record stats
@@ -383,6 +385,21 @@ private:
     std::thread thread_;
     std::atomic<uint64_t> dispatched_{0};
     
+    // The engine picks the LB with the raw five-tuple hash, so reusing that same
+    // hash here would be perfectly correlated: with 2 LBs x 2 FPs, h%2 gives the
+    // same answer twice and each LB only ever feeds one of its two FPs. Mixing
+    // the bits first decorrelates the two stages while staying a pure function
+    // of the tuple, so a flow still always lands on the same FP (FastPath owns
+    // per-flow state and relies on that affinity).
+    static size_t mixHash(size_t h) {
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33;
+        h *= 0xc4ceb9fe1a85ec53ULL;
+        h ^= h >> 33;
+        return h;
+    }
+
     void run() {
         while (running_) {
             auto pkt_opt = input_queue_.pop(100);
@@ -390,7 +407,7 @@ private:
             
             // Hash to select FP
             FiveTupleHash hasher;
-            size_t fp_idx = hasher(pkt_opt->tuple) % num_fps_;
+            size_t fp_idx = mixHash(hasher(pkt_opt->tuple)) % num_fps_;
             
             fps_[fp_idx]->queue().push(std::move(*pkt_opt));
             dispatched_++;
@@ -934,7 +951,7 @@ Live capture mode (sniff a network interface):
   )" << prog << R"( --live <interface> [output.pcap] [options]
 
 Options:
-  --block-ip <ip>        Block source IP
+  --block-ip <ip>        Block an IP (matches source or destination)
   --block-app <app>      Block application (YouTube, Facebook, etc.)
   --block-domain <dom>   Block domain (substring match)
   --lbs <n>              Number of load balancer threads (default: 2)

@@ -3,5 +3,7 @@ build/
 *.pcap
 dpi_engine
 packet_analyzer
-.claude/
-CLAUDE.md
+
+# these two are tracked on purpose: test fixture + sample output
+!test_dpi.pcap
+!output.pcap
